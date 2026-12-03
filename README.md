@@ -17,7 +17,7 @@ content://com.xiaomi.bluetooth.fileprovider/internal_files/target/<设备ID>/<�
 ## 做法
 
 1. hook `android.view.View#onVisibilityAggregated`。这个类在 framework 层，插件自己的 ClassLoader 里 `findClass` 会 `ClassNotFoundException`，所以不能用 `XposedHelpers.findAndHookMethod` 直接指定，只能按类名过滤后从 framework 的 ClassLoader 拿。
-2. 找到正在播放耳机素材的 `TextureVideoView`（按资源 URI 判定），用 `MediaMetadataRetriever` 把它逐帧解码出来。
+2. 找到正在播放耳机素材的 `TextureVideoView`（按资源 URI 判定），用 `MediaMetadataRetriever` 把它逐帧解码出来。解码放在单独的线程里，解完再回主线程挂图——主线程里调 `getFrameAtIndex` 是 binder 同步调用，后台有应用占满 CPU 时能卡住十几秒，直接 ANR。
 3. 每帧算出亮度当 alpha：`0.299R + 0.587G + 0.114B`，套 `ColorMatrixColorFilter`，得到带透明边缘的位图。
 4. 在原 view 的父容器里 `indexOfChild(v) + 1` 插入一个 `ImageView`，用 `AnimationDrawable` 按原视频帧序播放。
 5. 原 view `setAlpha(0)` 并反射调用 `pause()`，这样它不再绘制，但播放状态还在。
@@ -26,13 +26,13 @@ content://com.xiaomi.bluetooth.fileprovider/internal_files/target/<设备ID>/<�
 
 - **不能用 `setVisibility(INVISIBLE)`**。父容器里父与子 visibility 是联动的，藏掉原 view 会把刚插进去的覆盖层一起藏掉。
 - 覆盖层按 `WeakHashMap<View, ImageView>` 一对一绑定，`View` 回收后自动失效，不会无限增长。
-- 帧缓存上限 6 帧，LRU。
+- 帧缓存上限 6 段素材，LRU；同一段素材只解码一次，解码失败后一分钟内不再重试。
 
 ## 安装
 
 预编译包见 [Releases](https://github.com/YunYanShaoKaoJiang/Xiaomi-BudsIsland/releases)。
 
-- 包名 `com.kernel.xiaomibudsisland`，Xposed 作用域 `com.android.systemui`，min API 93，版本 1.1。
+- 包名 `com.kernel.xiaomibudsisland`，Xposed 作用域 `com.android.systemui`，min API 93，版本 1.2。
 - LSPosed 里启用模块，作用域只勾「系统界面」，然后 `am force-stop com.android.systemui`（或直接重启手机）。
 - 播放耳机动画时切换设备/重新打开胶囊即可看到效果，不需要重启。
 
@@ -48,7 +48,14 @@ content://com.xiaomi.bluetooth.fileprovider/internal_files/target/<设备ID>/<�
 
 - **`BLASTBufferQueue::acquireNextBufferLocked failed ... status=-24 (ENOSPC)` 崩溃**：图形 buffer 被耗尽，常见于同时装了抓屏、实时模糊、玻璃效果类模块。跟本模块没有直接关系，但会让「改了没用 / 一开就崩」的锅落到这里。
 - 目前只处理 `tws_earphone` 系列素材。头戴、音箱等品类如果也有同样问题，素材路径规则相同，改一下匹配即可。
-- 帧缓存 6 帧，很长的动画（基本不会出现）会有轻微重复解码。
+- 首次遇到某段素材要实时解码 45 帧，低端机约 1–3 秒。这段时间界面不会被卡住（解码在后台线程），但耳机图标会晚一点变成透明版本；此后同素材走缓存，瞬间出来。
+- 缓存的是解码后的位图，6 段素材约 13MB，占用随素材尺寸浮动。
+
+## 更新记录
+
+- **1.2**（2026-12-03）修复 SystemUI ANR：视频帧解码从主线程挪到独立线程，同素材结果复用，失败后一分钟内不重试。
+- **1.1** 首个 Release 版本。
+- **1.0** 初版。
 
 ## 许可
 

@@ -17,4 +17,6 @@ public class View {
     public void setTag(Object o) {}
     public Object getTag() { return null; }
     public void setAlpha(float a) {}
+    public float getAlpha() { return 1f; }
+    public boolean isAttachedToWindow() { return true; }
 }

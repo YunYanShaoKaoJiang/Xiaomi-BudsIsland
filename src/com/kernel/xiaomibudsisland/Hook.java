@@ -1,9 +1,18 @@
 package com.kernel.xiaomibudsisland;
 
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 
 import android.content.Context;
 import android.graphics.Bitmap;
@@ -29,15 +38,61 @@ public class Hook implements IXposedHookLoadPackage {
     private static final String TAG = "IslandAlpha ";
     private static final String TARGET = "miui.systemui.widget.TextureVideoView";
     private static final int CACHE_LIMIT = 6;
+    private static final int MAX_FRAMES = 90;
+    private static final int BATCH = 12;
+    // 解码预算：超过就用手上已有的帧，别让后台线程无限跑
+    private static final long DECODE_BUDGET_MS = 8000L;
+    // 解码失败后冷静期，避免每次可见性变化都重试一遍
+    private static final long FAIL_BACKOFF_MS = 60000L;
 
+    private static final float[] LUMA = new float[]{
+            1f, 0f, 0f, 0f, 0f,
+            0f, 1f, 0f, 0f, 0f,
+            0f, 0f, 1f, 0f, 0f,
+            0.299f, 0.587f, 0.114f, 0f, 0f
+    };
+
+    // 只在主线程读写
     private static final Map<View, ImageView> OVERLAYS = new WeakHashMap<View, ImageView>();
-    private static final LinkedHashMap<String, ArrayList<Bitmap>> CACHE =
-            new LinkedHashMap<String, ArrayList<Bitmap>>(8, 0.75f, true) {
+    private static final Map<View, Boolean> WANTED = new WeakHashMap<View, Boolean>();
+
+    // CACHE / DECODING / FAILED_AT / WAITERS 都由 LOCK 保护
+    private static final Object LOCK = new Object();
+    private static final LinkedHashMap<String, Frames> CACHE =
+            new LinkedHashMap<String, Frames>(8, 0.75f, true) {
                 @Override
-                protected boolean removeEldestEntry(Map.Entry<String, ArrayList<Bitmap>> eldest) {
+                protected boolean removeEldestEntry(Map.Entry<String, Frames> eldest) {
                     return size() > CACHE_LIMIT;
                 }
             };
+    private static final Set<String> DECODING = new HashSet<String>();
+    private static final Map<String, Long> FAILED_AT = new HashMap<String, Long>();
+    // 同一段素材被多个 view 要的时候，解完一起挂
+    private static final Map<String, ArrayList<View>> WAITERS = new HashMap<String, ArrayList<View>>();
+
+    private static Method PAUSE;
+    private static final Map<Class<?>, Constructor<?>> LP_CTORS = new HashMap<Class<?>, Constructor<?>>();
+
+    private static final ExecutorService DECODER = Executors.newSingleThreadExecutor(new ThreadFactory() {
+        public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, "IslandAlpha-decode");
+            t.setDaemon(true);
+            t.setPriority(Thread.NORM_PRIORITY - 1);
+            return t;
+        }
+    });
+
+    static final class Frames {
+        final ArrayList<Bitmap> list;
+        final int delay;
+        final boolean complete;
+
+        Frames(ArrayList<Bitmap> list, int delay, boolean complete) {
+            this.list = list;
+            this.delay = delay;
+            this.complete = complete;
+        }
+    }
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) {
@@ -54,6 +109,9 @@ public class Hook implements IXposedHookLoadPackage {
                         if (!TARGET.equals(v.getClass().getName())) return;
                         Object vis = param.args[0];
                         final boolean visible = vis instanceof Boolean && (Boolean) vis;
+                        synchronized (WANTED) {
+                            WANTED.put(v, visible);
+                        }
                         v.post(new Runnable() {
                             public void run() {
                                 try {
@@ -72,7 +130,7 @@ public class Hook implements IXposedHookLoadPackage {
                     }
                 }
             });
-            XposedBridge.log(TAG + "hooked View.onVisibilityAggregated (v2)");
+            XposedBridge.log(TAG + "hooked View.onVisibilityAggregated (v4, async decode)");
         } catch (Throwable t) {
             XposedBridge.log(TAG + "hook failed: " + t);
         }
@@ -85,7 +143,18 @@ public class Hook implements IXposedHookLoadPackage {
 
     private static void hide(View v) {
         ImageView iv = OVERLAYS.remove(v);
-        if (iv == null) return;
+        if (iv != null) detach(iv);
+        restore(v);
+    }
+
+    private static void restore(View v) {
+        try {
+            if (v.getAlpha() != 1f) v.setAlpha(1f);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void detach(ImageView iv) {
         Drawable d = iv.getDrawable();
         if (d instanceof AnimationDrawable) {
             try {
@@ -106,96 +175,292 @@ public class Hook implements IXposedHookLoadPackage {
         }
     }
 
+    /**
+     * 主线程入口。只做判断和挂载，解码全在后台线程。
+     */
     private static void handle(View v) {
-        Object u = XposedHelpers.getObjectField(v, "mUri");
-        if (!(u instanceof Uri)) return;
+        synchronized (WANTED) {
+            Boolean w = WANTED.get(v);
+            if (w != null && !w.booleanValue()) {
+                hide(v);
+                return;
+            }
+        }
+        if (!isAttached(v)) {
+            restore(v);
+            return;
+        }
+        Object u;
+        try {
+            u = XposedHelpers.getObjectField(v, "mUri");
+        } catch (Throwable t) {
+            u = null;
+        }
+        if (!(u instanceof Uri)) {
+            restore(v);
+            return;
+        }
         Uri uri = (Uri) u;
-        if (!isTarget(uri)) return;
+        if (!isTarget(uri)) {
+            restore(v);
+            return;
+        }
         ViewParent p = v.getParent();
-        if (!(p instanceof ViewGroup)) return;
+        if (!(p instanceof ViewGroup)) {
+            restore(v);
+            return;
+        }
         ViewGroup parent = (ViewGroup) p;
+        Integer slot = indexOf(parent, v);
+        if (slot == null) {
+            restore(v);
+            return;
+        }
         String key = uri.toString();
 
         ImageView iv = OVERLAYS.get(v);
-        if (iv != null && key.equals(iv.getTag()) && iv.getParent() == parent) {
-            iv.setVisibility(View.VISIBLE);
-            Drawable d = iv.getDrawable();
-            if (d instanceof AnimationDrawable) {
+        if (iv != null && key.equals(iv.getTag())) {
+            if (iv.getParent() != parent) {
+                // 被 reparent 过，旧位置的覆盖层已经没意义
+                detach(iv);
+                OVERLAYS.remove(v);
+                iv = null;
+            } else {
+                iv.setVisibility(View.VISIBLE);
+                Drawable d = iv.getDrawable();
+                if (d instanceof AnimationDrawable) {
+                    try {
+                        if (!((AnimationDrawable) d).isRunning()) ((AnimationDrawable) d).start();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                pin(v);
+                return;
+            }
+        }
+
+        Frames frames;
+        synchronized (LOCK) {
+            frames = CACHE.get(key);
+        }
+        if (frames != null) {
+            build(v, parent, slot.intValue(), key, frames);
+            return;
+        }
+        schedule(v, uri, key);
+    }
+
+    private static boolean isAttached(View v) {
+        try {
+            return v.isAttachedToWindow();
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    private static Integer indexOf(ViewGroup parent, View v) {
+        try {
+            int i = parent.indexOfChild(v);
+            return i < 0 ? null : Integer.valueOf(i);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * 把解码排到后台线程。同一段素材只解一次；失败过的素材一分钟内不再重试。
+     */
+    private static void schedule(final View v, final Uri uri, final String key) {
+        final Context ctx = v.getContext();
+        synchronized (LOCK) {
+            if (CACHE.containsKey(key)) return;
+            if (DECODING.contains(key)) {
+                ArrayList<View> waiters = WAITERS.get(key);
+                if (waiters == null) {
+                    waiters = new ArrayList<View>(2);
+                    WAITERS.put(key, waiters);
+                }
+                if (!waiters.contains(v) && waiters.size() < 8) waiters.add(v);
+                return;
+            }
+            Long bad = FAILED_AT.get(key);
+            if (bad != null && System.currentTimeMillis() - bad.longValue() < FAIL_BACKOFF_MS) return;
+            DECODING.add(key);
+        }
+        DECODER.execute(new Runnable() {
+            public void run() {
+                Frames decoded = null;
                 try {
-                    if (!((AnimationDrawable) d).isRunning()) ((AnimationDrawable) d).start();
-                } catch (Throwable ignored) {
+                    decoded = decode(ctx, uri);
+                } catch (Throwable t) {
+                    XposedBridge.log(TAG + "decode crashed: " + t);
+                }
+                ArrayList<View> waiters;
+                synchronized (LOCK) {
+                    DECODING.remove(key);
+                    waiters = WAITERS.remove(key);
+                    if (decoded != null) {
+                        FAILED_AT.remove(key);
+                        if (decoded.complete) CACHE.put(key, decoded);
+                        else XposedBridge.log(TAG + "partial clip, not cached: " + key);
+                    } else {
+                        FAILED_AT.put(key, System.currentTimeMillis());
+                    }
+                }
+                if (decoded == null) {
+                    for (int i = 0; waiters != null && i < waiters.size(); i++) restore(waiters.get(i));
+                    return;
+                }
+                post(v);
+                for (int i = 0; waiters != null && i < waiters.size(); i++) {
+                    View w = waiters.get(i);
+                    if (w != v) post(w);
                 }
             }
+        });
+    }
+
+    private static void post(final View v) {
+        if (!isAttached(v)) return;
+        v.post(new Runnable() {
+            public void run() {
+                try {
+                    handle(v);
+                } catch (Throwable t) {
+                    XposedBridge.log(TAG + "attach failed: " + t);
+                }
+            }
+        });
+    }
+
+    private static Frames decode(Context ctx, Uri uri) {
+        long t0 = System.currentTimeMillis();
+        MediaMetadataRetriever mm = new MediaMetadataRetriever();
+        ArrayList<Bitmap> frames = new ArrayList<Bitmap>(48);
+        long dur = 0L;
+        int expected = 0;
+        try {
+            mm.setDataSource(ctx, uri);
+            String d = mm.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+            if (d != null) {
+                try {
+                    dur = Long.parseLong(d.trim());
+                } catch (NumberFormatException ignored) {
+                }
+            }
+            String fc = mm.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT);
+            if (fc != null) {
+                try {
+                    expected = Integer.parseInt(fc.trim());
+                } catch (NumberFormatException ignored) {
+                }
+            }
+            int i = 0;
+            while (i < MAX_FRAMES && System.currentTimeMillis() - t0 < DECODE_BUDGET_MS) {
+                int n = Math.min(BATCH, MAX_FRAMES - i);
+                List<Bitmap> chunk = null;
+                try {
+                    chunk = mm.getFramesAtIndex(i, n);
+                } catch (Throwable ignored) {
+                    chunk = null;
+                }
+                if (chunk != null && !chunk.isEmpty()) {
+                    frames.addAll(chunk);
+                    i += chunk.size();
+                    continue;
+                }
+                Bitmap b;
+                try {
+                    b = mm.getFrameAtIndex(i);
+                } catch (Throwable t) {
+                    break;
+                }
+                if (b == null) break;
+                frames.add(b);
+                i++;
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "decode failed: " + t);
+            frames.clear();
+        } finally {
+            try {
+                mm.release();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (frames.isEmpty()) return null;
+        int total = expected > 0 ? expected : frames.size();
+        int delay = (int) Math.max(20L, (dur > 0 ? dur : 1000L) / total);
+        boolean complete = expected <= 0 || frames.size() >= expected;
+        XposedBridge.log(TAG + "decoded " + frames.size() + "/" + total + " frames in "
+                + (System.currentTimeMillis() - t0) + "ms, " + uri);
+        return new Frames(frames, delay, complete);
+    }
+
+    private static void build(View v, ViewGroup parent, int slot, String key, Frames frames) {
+        ImageView iv = OVERLAYS.get(v);
+        if (iv != null && key.equals(iv.getTag()) && iv.getParent() == parent) {
             pin(v);
             return;
         }
+        if (iv != null) detach(iv);
 
-        ArrayList<Bitmap> frames = loadFrames(v.getContext(), uri, key);
-        if (frames == null || frames.isEmpty()) return;
-
-        long dur = 1000L;
-        try {
-            MediaMetadataRetriever mm = new MediaMetadataRetriever();
-            mm.setDataSource(v.getContext(), uri);
-            String s = mm.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
-            if (s != null) dur = Long.parseLong(s);
-            mm.release();
-        } catch (Throwable ignored) {
-        }
-        int delay = (int) Math.max(20L, dur / frames.size());
-
+        Context ctx = v.getContext();
         AnimationDrawable ad = new AnimationDrawable();
-        for (int i = 0; i < frames.size(); i++) {
-            ad.addFrame(new BitmapDrawable(v.getContext().getResources(), frames.get(i)), delay);
+        ColorMatrixColorFilter filter = new ColorMatrixColorFilter(LUMA);
+        for (int i = 0; i < frames.list.size(); i++) {
+            // 滤镜要设在每一帧上：AnimationDrawable 是容器，draw 时只画当前子帧，
+            // 容器自己的 colorFilter 到不了像素
+            BitmapDrawable bd = new BitmapDrawable(ctx.getResources(), frames.list.get(i));
+            bd.setColorFilter(filter);
+            ad.addFrame(bd, frames.delay);
         }
         ad.setOneShot(false);
-        float[] mtx = new float[]{
-                1f, 0f, 0f, 0f, 0f,
-                0f, 1f, 0f, 0f, 0f,
-                0f, 0f, 1f, 0f, 0f,
-                0.299f, 0.587f, 0.114f, 0f, 0f
-        };
-        ad.setColorFilter(new ColorMatrixColorFilter(mtx));
 
-        if (iv != null) {
-            iv.setImageDrawable(null);
-            ViewParent op = iv.getParent();
-            if (op instanceof ViewGroup) ((ViewGroup) op).removeView(iv);
-        }
-        iv = new ImageView(v.getContext());
+        iv = new ImageView(ctx);
         iv.setTag(key);
         iv.setScaleType(ImageView.ScaleType.FIT_XY);
         iv.setImageDrawable(ad);
         try {
-            parent.addView(iv, parent.indexOfChild(v) + 1, cloneLp(v));
+            parent.addView(iv, slot + 1, cloneLp(v));
         } catch (Throwable t) {
             XposedBridge.log(TAG + "add failed: " + t);
-            parent.addView(iv, new ViewGroup.LayoutParams(v.getWidth(), v.getHeight()));
+            try {
+                parent.addView(iv, new ViewGroup.LayoutParams(v.getWidth(), v.getHeight()));
+            } catch (Throwable t2) {
+                XposedBridge.log(TAG + "add fallback failed: " + t2);
+                restore(v);
+                return;
+            }
         }
         OVERLAYS.put(v, iv);
         pin(v);
-        final ImageView fiv = iv;
+        final AnimationDrawable fad = ad;
         iv.post(new Runnable() {
             public void run() {
                 try {
-                    ad.start();
+                    fad.start();
                 } catch (Throwable ignored) {
                 }
             }
         });
-        XposedBridge.log(TAG + "overlay " + frames.size() + " frames, " + delay + "ms, " + uri);
-    }
-
-    private static String cls(Object o) {
-        return o == null ? "null" : o.getClass().getName();
+        XposedBridge.log(TAG + "overlay " + frames.list.size() + " frames, " + frames.delay + "ms, " + key);
     }
 
     private static ViewGroup.LayoutParams cloneLp(View v) {
         ViewGroup.LayoutParams src = v.getLayoutParams();
         if (src == null) return new ViewGroup.LayoutParams(v.getWidth(), v.getHeight());
         try {
-            java.lang.reflect.Constructor<?> c = src.getClass().getConstructor(int.class, int.class);
-            return (ViewGroup.LayoutParams) c.newInstance(src.width, src.height);
+            Class<?> c = src.getClass();
+            Constructor<?> ctor;
+            synchronized (LP_CTORS) {
+                ctor = LP_CTORS.get(c);
+                if (ctor == null) {
+                    ctor = c.getConstructor(int.class, int.class);
+                    LP_CTORS.put(c, ctor);
+                }
+            }
+            return (ViewGroup.LayoutParams) ctor.newInstance(src.width, src.height);
         } catch (Throwable t) {
             return new ViewGroup.LayoutParams(src.width, src.height);
         }
@@ -203,49 +468,17 @@ public class Hook implements IXposedHookLoadPackage {
 
     private static void pin(View v) {
         try {
-            v.setAlpha(0f);
+            if (v.getAlpha() != 0f) v.setAlpha(0f);
         } catch (Throwable ignored) {
         }
         try {
-            java.lang.reflect.Method p = v.getClass().getMethod("pause");
-            p.invoke(v);
+            Method m = PAUSE;
+            if (m == null) {
+                m = v.getClass().getMethod("pause");
+                PAUSE = m;
+            }
+            m.invoke(v);
         } catch (Throwable ignored) {
         }
-    }
-
-    private static ArrayList<Bitmap> loadFrames(Context ctx, Uri uri, String key) {
-        synchronized (CACHE) {
-            ArrayList<Bitmap> hit = CACHE.get(key);
-            if (hit != null) return hit;
-        }
-        ArrayList<Bitmap> frames = new ArrayList<Bitmap>();
-        MediaMetadataRetriever mmr = new MediaMetadataRetriever();
-        try {
-            mmr.setDataSource(ctx, uri);
-            for (int i = 0; i < 90; i++) {
-                Bitmap b;
-                try {
-                    b = mmr.getFrameAtIndex(i);
-                } catch (Throwable t) {
-                    break;
-                }
-                if (b == null) break;
-                frames.add(b);
-            }
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "decode failed: " + t);
-            return null;
-        } finally {
-            try {
-                mmr.release();
-            } catch (Throwable ignored) {
-            }
-        }
-        if (!frames.isEmpty()) {
-            synchronized (CACHE) {
-                CACHE.put(key, frames);
-            }
-        }
-        return frames;
     }
 }
