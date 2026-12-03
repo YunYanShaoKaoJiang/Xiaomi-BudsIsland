@@ -34,6 +34,7 @@ content://com.xiaomi.bluetooth.fileprovider/internal_files/target/<设备ID>/<�
 
 - 包名 `com.kernel.xiaomibudsisland`，Xposed 作用域 `com.android.systemui`，min API 93，版本 1.2。
 - LSPosed 里启用模块，作用域只勾「系统界面」，然后 `am force-stop com.android.systemui`（或直接重启手机）。
+- 1.2 起换了签名密钥，与 1.1 及更早的包不通用。已经装了旧版的先卸载再装，否则报 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`。
 - 播放耳机动画时切换设备/重新打开胶囊即可看到效果，不需要重启。
 
 ## 构建
